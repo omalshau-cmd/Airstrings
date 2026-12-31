@@ -1,0 +1,190 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<meta name="theme-color" content="#050611">
+<title>AIRSTRINGS — Hand Music</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body { margin:0; width:100%; height:100%; overflow:hidden; background:#050611; color:#f5f7ff; font-family:system-ui,-apple-system,sans-serif; }
+  #stage { position:fixed; inset:0; display:grid; place-items:center; background:radial-gradient(ellipse at 50% 45%,#15152d 0%,#070812 55%,#020308 100%); }
+  video, canvas { position:absolute; width:100%; height:100%; object-fit:cover; transform:scaleX(-1); }
+  video { opacity:.78; }
+  canvas { pointer-events:none; }
+  #shade { position:absolute; inset:0; background:linear-gradient(180deg,rgba(2,3,10,.35),transparent 28%,transparent 70%,rgba(2,3,10,.65)); pointer-events:none; }
+  header { position:absolute; z-index:2; top:max(16px,env(safe-area-inset-top)); left:18px; right:18px; display:flex; justify-content:space-between; align-items:center; }
+  .brand { font-weight:850; letter-spacing:.22em; font-size:14px; text-shadow:0 0 18px #66eaff; }
+  #status { font-size:11px; color:#aeb9d6; letter-spacing:.06em; text-align:right; }
+  #panel { position:absolute; z-index:3; left:16px; right:16px; bottom:max(18px,env(safe-area-inset-bottom)); padding:16px; border:1px solid #ffffff20; border-radius:20px; background:rgba(8,10,25,.78); backdrop-filter:blur(16px); box-shadow:0 10px 40px #0008; }
+  #message { font-size:13px; color:#c6cce0; min-height:20px; margin-bottom:12px; text-align:center; }
+  .controls { display:flex; gap:10px; }
+  button { flex:1; border:0; border-radius:13px; padding:14px 12px; font-weight:750; font-size:14px; color:#050611; background:linear-gradient(100deg,#7af4ff,#c49bff); }
+  button.secondary { color:#e8ebff; background:#242842; border:1px solid #ffffff20; }
+  #hint { font-size:11px; line-height:1.45; color:#8f9ab9; text-align:center; margin-top:10px; }
+  .hidden { display:none; }
+</style>
+</head>
+<body>
+<div id="stage">
+  <video id="camera" playsinline muted></video>
+  <canvas id="overlay"></canvas>
+  <div id="shade"></div>
+  <header><div class="brand">AIRSTRINGS</div><div id="status">CAMERA OFF</div></header>
+  <section id="panel">
+    <div id="message">Put your phone somewhere stable, then start the camera.</div>
+    <div class="controls">
+      <button id="start">START EXPERIENCE</button>
+      <button id="sound" class="secondary">SOUND ON</button>
+    </div>
+    <div id="hint">Allow camera access. Stand back so both hands are visible. Best in a bright room.</div>
+  </section>
+</div>
+
+<script type="module">
+import { FilesetResolver, HandLandmarker } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14";
+
+const video = document.querySelector("#camera");
+const canvas = document.querySelector("#overlay");
+const ctx = canvas.getContext("2d");
+const startBtn = document.querySelector("#start");
+const soundBtn = document.querySelector("#sound");
+const statusEl = document.querySelector("#status");
+const messageEl = document.querySelector("#message");
+
+let landmarker = null, stream = null, audio = null, soundEnabled = true;
+let lastVideoTime = -1;
+let lastPlayed = [];
+const strings = [
+  {name:"A5", hz:880.00, color:"#9dfcff"},
+  {name:"C#6",hz:1108.73,color:"#83eaff"},
+  {name:"D#6",hz:1244.51,color:"#a4a1ff"},
+  {name:"E6", hz:1318.51,color:"#c9a0ff"},
+  {name:"G#5",hz:830.61,color:"#df9cff"},
+  {name:"C#5",hz:554.37,color:"#c69cff"},
+  {name:"D#5",hz:622.25,color:"#f2a4ff"},
+  {name:"E5", hz:659.25,color:"#b8a5ff"}
+];
+
+function resize() {
+  const dpr = Math.min(devicePixelRatio || 1, 2);
+  canvas.width = Math.round(innerWidth*dpr);
+  canvas.height = Math.round(innerHeight*dpr);
+  ctx.setTransform(dpr,0,0,dpr,0,0);
+}
+addEventListener("resize", resize); resize();
+
+function playNote(hz) {
+  if (!soundEnabled || !audio) return;
+  const now = audio.currentTime;
+  const osc = audio.createOscillator();
+  const gain = audio.createGain();
+  osc.type = "sine";
+  osc.frequency.value = hz;
+  gain.gain.setValueAtTime(0.0001,now);
+  gain.gain.exponentialRampToValueAtTime(0.16,now+0.015);
+  gain.gain.exponentialRampToValueAtTime(0.0001,now+0.42);
+  osc.connect(gain); gain.connect(audio.destination);
+  osc.start(now); osc.stop(now+0.45);
+}
+
+function drawGlowLine(x1,y,x2,label,color,active=false) {
+  ctx.save();
+  ctx.lineCap = "round";
+  ctx.shadowBlur = active ? 28 : 17;
+  ctx.shadowColor = color;
+  ctx.strokeStyle = color;
+  ctx.globalAlpha = active ? 1 : .86;
+  ctx.lineWidth = active ? 3.5 : 2.2;
+  ctx.beginPath(); ctx.moveTo(x1,y); ctx.lineTo(x2,y); ctx.stroke();
+  ctx.shadowBlur = 0;
+  ctx.fillStyle = "#fff";
+  for (const x of [x1,x2]) { ctx.beginPath(); ctx.arc(x,y,active?4:3,0,Math.PI*2); ctx.fill(); }
+  ctx.font = "600 11px system-ui";
+  ctx.fillStyle = color;
+  ctx.fillText(label,x1+7,y-9);
+  ctx.restore();
+}
+
+function render() {
+  requestAnimationFrame(render);
+  if (!landmarker || video.readyState < 2 || video.currentTime === lastVideoTime) return;
+  lastVideoTime = video.currentTime;
+  const w=innerWidth, h=innerHeight;
+  ctx.clearRect(0,0,w,h);
+  const result = landmarker.detectForVideo(video, performance.now());
+  const hands = result.landmarks || [];
+  if (hands.length < 2) {
+    messageEl.textContent = hands.length === 1 ? "One hand found — show both hands to create the strings." : "Show both hands to the camera.";
+    return;
+  }
+  const wrists = hands.map(hand=>({x:hand[0].x*w,y:hand[0].y*h,hand}));
+  wrists.sort((a,b)=>a.x-b.x);
+  const left=wrists[0], right=wrists[1];
+  const x1=Math.max(18,left.x+22), x2=Math.min(w-18,right.x-22);
+  if (x2-x1 < 70) {
+    messageEl.textContent = "Move your hands farther apart.";
+    return;
+  }
+  const centerY=(left.y+right.y)/2;
+  const gap=Math.min(43,Math.max(29,h*.045));
+  const startY=centerY-gap*3.5;
+  const tips=[];
+  for (const hand of hands) {
+    for (const id of [8,12,16,20]) tips.push({x:hand[id].x*w,y:hand[id].y*h});
+  }
+  messageEl.textContent = "Move a fingertip through a glowing string to play a note.";
+  strings.forEach((s,i)=>{
+    const y=startY+i*gap;
+    let active=false;
+    for (const p of tips) {
+      if (p.x>x1 && p.x<x2 && Math.abs(p.y-y)<13) active=true;
+    }
+    drawGlowLine(x1,y,x2,s.name,s.color,active);
+    if (active && performance.now()-(lastPlayed[i]||0)>230) {
+      playNote(s.hz); lastPlayed[i]=performance.now();
+    }
+  });
+  for (const p of tips) {
+    ctx.beginPath(); ctx.arc(p.x,p.y,5,0,Math.PI*2);
+    ctx.fillStyle="#ffffff"; ctx.shadowColor="#7af4ff"; ctx.shadowBlur=12; ctx.fill(); ctx.shadowBlur=0;
+  }
+}
+
+async function start() {
+  startBtn.disabled=true; startBtn.textContent="STARTING…";
+  try {
+    audio = audio || new (window.AudioContext || window.webkitAudioContext)();
+    await audio.resume();
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio:false, video:{facingMode:"user",width:{ideal:1280},height:{ideal:720}}
+    });
+    video.srcObject=stream;
+    await video.play();
+    const vision = await FilesetResolver.forVisionTasks(
+      "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm"
+    );
+    landmarker = await HandLandmarker.createFromOptions(vision,{
+      baseOptions:{modelAssetPath:"https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task",delegate:"GPU"},
+      runningMode:"VIDEO",numHands:2
+    });
+    statusEl.textContent="LIVE · TWO-HAND TRACKING";
+    startBtn.textContent="CAMERA RUNNING";
+    messageEl.textContent="Show both hands to the camera.";
+    render();
+  } catch (err) {
+    console.error(err);
+    messageEl.textContent="Could not start. Allow camera access and open this page over HTTPS, then try again.";
+    statusEl.textContent="SETUP NEEDED";
+    startBtn.disabled=false; startBtn.textContent="TRY AGAIN";
+  }
+}
+startBtn.addEventListener("click",start);
+soundBtn.addEventListener("click",()=>{
+  soundEnabled=!soundEnabled;
+  soundBtn.textContent=soundEnabled?"SOUND ON":"SOUND OFF";
+  if (audio && audio.state==="suspended") audio.resume();
+});
+</script>
+</body>
+</html>
